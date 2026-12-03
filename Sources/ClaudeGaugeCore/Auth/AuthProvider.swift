@@ -3,6 +3,7 @@ import Foundation
 public struct ResolvedAccount: Sendable {
   public let id: String
   public let organizationName: String?
+  public let accountEmail: String?
   public let subscriptionType: String?
   public let accessToken: String
 }
@@ -42,7 +43,7 @@ final class AuthProvider {
         return ResolvedAccounts(accounts: [], activeId: nil)
       }
       let fallback = ResolvedAccount(
-        id: "claude-code", organizationName: nil,
+        id: "claude-code", organizationName: nil, accountEmail: nil,
         subscriptionType: credentials.subscriptionType, accessToken: credentials.accessToken)
       return ResolvedAccounts(accounts: [fallback], activeId: fallback.id)
     }
@@ -61,6 +62,7 @@ final class AuthProvider {
       resolved.append(
         ResolvedAccount(
           id: account.id, organizationName: tokens.organizationName,
+          accountEmail: tokens.accountEmail,
           subscriptionType: tokens.subscriptionType, accessToken: tokens.accessToken))
     }
     if didRefresh { tokenStore.save(stored) }
@@ -76,6 +78,8 @@ final class AuthProvider {
       subscriptionType: refreshed.subscriptionType ?? tokens.subscriptionType,
       scopes: refreshed.scopes ?? tokens.scopes,
       organizationId: refreshed.organizationId ?? tokens.organizationId,
-      organizationName: refreshed.organizationName ?? tokens.organizationName)
+      organizationName: refreshed.organizationName ?? tokens.organizationName,
+      accountId: refreshed.accountId ?? tokens.accountId,
+      accountEmail: refreshed.accountEmail ?? tokens.accountEmail)
   }
 }
