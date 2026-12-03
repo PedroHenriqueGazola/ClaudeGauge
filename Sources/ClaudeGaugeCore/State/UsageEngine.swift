@@ -3,10 +3,15 @@ import Foundation
 public struct AccountUsage: Sendable, Identifiable {
   public let id: String
   public let organizationName: String?
+  public let accountEmail: String?
   public let subscriptionType: String?
   public let snapshot: UsageSnapshot?
   public let errorMessage: String?
   public let needsReauth: Bool
+
+  public var title: String {
+    organizationName ?? subscriptionType?.capitalized ?? "Conta Claude"
+  }
 }
 
 public struct UsageRefreshResult {
@@ -72,6 +77,7 @@ public actor UsageEngine {
       snapshotById[account.id] = snapshot
       return AccountUsage(
         id: account.id, organizationName: account.organizationName,
+        accountEmail: account.accountEmail,
         subscriptionType: account.subscriptionType, snapshot: snapshot, errorMessage: nil,
         needsReauth: false)
     } catch {
@@ -86,6 +92,7 @@ public actor UsageEngine {
       }
       return AccountUsage(
         id: account.id, organizationName: account.organizationName,
+        accountEmail: account.accountEmail,
         subscriptionType: account.subscriptionType, snapshot: snapshotById[account.id],
         errorMessage: message, needsReauth: needsReauth)
     }

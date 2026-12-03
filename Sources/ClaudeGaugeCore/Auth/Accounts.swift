@@ -1,8 +1,8 @@
 import Foundation
 
-// Uma conta conectada = um token OAuth (por organização) + um id estável gerado
-// pelo cliente. O id do cliente é a chave (não o org id), pra sobreviver a um
-// token legado sem org id; o org id só serve pra deduplicar e rotular.
+// Uma conta conectada = um token OAuth (por usuário) + um id estável gerado
+// pelo cliente. O id do cliente é a chave, pra sobreviver a um token legado sem
+// account/org id; esses ids só servem pra deduplicar e rotular.
 public struct StoredAccount: Codable, Equatable, Identifiable, Sendable {
   public let id: String
   public var tokens: OAuthTokens
@@ -37,18 +37,17 @@ public struct StoredAccounts: Codable, Equatable, Sendable {
     accounts.first { $0.id == id }
   }
 
-  // Adiciona ou substitui: se já existe uma conta da mesma org, atualiza o token
-  // dela (mantendo o id); senão cria uma nova. Retorna o id da conta afetada.
+  // Adiciona ou substitui: se já existe a mesma conta (mesmo usuário), atualiza
+  // o token dela (mantendo o id); senão cria uma nova. Retorna o id da conta afetada.
   @discardableResult
   public mutating func upsert(_ tokens: OAuthTokens, id newId: String) -> String {
-    if let orgId = tokens.organizationId,
-      let index = accounts.firstIndex(where: { $0.tokens.organizationId == orgId })
-    {
-      accounts[index].tokens = tokens
-      return accounts[index].id
+    guard let index = accounts.firstIndex(where: { $0.tokens.identifiesSameAccount(as: tokens) })
+    else {
+      accounts.append(StoredAccount(id: newId, tokens: tokens))
+      return newId
     }
-    accounts.append(StoredAccount(id: newId, tokens: tokens))
-    return newId
+    accounts[index].tokens = tokens
+    return accounts[index].id
   }
 
   public mutating func updateTokens(id: String, _ tokens: OAuthTokens) {

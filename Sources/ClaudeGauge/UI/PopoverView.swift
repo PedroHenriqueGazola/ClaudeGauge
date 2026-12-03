@@ -129,10 +129,18 @@ struct PopoverView: View {
           Circle()
             .fill(isActive ? Palette.claudeOrange : Palette.textMuted)
             .frame(width: 7, height: 7)
-          Text(account.organizationName ?? account.subscriptionType?.capitalized ?? "Conta Claude")
-            .font(.system(size: 12.5, weight: .semibold))
-            .foregroundStyle(Palette.textPrimary)
-            .lineLimit(1)
+          VStack(alignment: .leading, spacing: 1) {
+            Text(account.title)
+              .font(.system(size: 12.5, weight: .semibold))
+              .foregroundStyle(Palette.textPrimary)
+              .lineLimit(1)
+            if let email = account.accountEmail {
+              Text(email)
+                .font(.system(size: 10))
+                .foregroundStyle(Palette.textMuted)
+                .lineLimit(1)
+            }
+          }
           Spacer(minLength: 8)
           Text(isActive ? "na barra" : "usar na barra")
             .font(.system(size: 10))

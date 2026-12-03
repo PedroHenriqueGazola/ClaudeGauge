@@ -133,7 +133,12 @@ struct SettingsView: View {
           .buttonStyle(.borderless).font(.caption)
       }
     } label: {
-      Text(account.organizationName ?? account.subscriptionType?.capitalized ?? "Conta Claude")
+      VStack(alignment: .leading, spacing: 2) {
+        Text(account.title)
+        if let email = account.accountEmail {
+          Text(email).font(.caption).foregroundStyle(.secondary)
+        }
+      }
     }
   }
 

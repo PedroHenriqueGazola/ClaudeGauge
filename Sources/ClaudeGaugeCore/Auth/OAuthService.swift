@@ -129,6 +129,7 @@ public struct OAuthService {
       .split(separator: " ")
       .map(String.init)
     let organization = root["organization"] as? [String: Any]
+    let account = root["account"] as? [String: Any]
 
     return OAuthTokens(
       accessToken: accessToken,
@@ -137,7 +138,9 @@ public struct OAuthService {
       subscriptionType: subscription(from: organization),
       scopes: scopes,
       organizationId: organization?["uuid"] as? String,
-      organizationName: organization?["name"] as? String)
+      organizationName: organization?["name"] as? String,
+      accountId: account?["uuid"] as? String,
+      accountEmail: account?["email_address"] as? String)
   }
 
   private func subscription(from organization: [String: Any]?) -> String? {
