@@ -3,24 +3,43 @@ import Foundation
 // Lê os transcripts do Claude Code (~/.claude/projects/**/*.jsonl) e soma os
 // tokens por modelo e por projeto (cwd) numa janela de dias, estimando o custo
 // equivalente API. Pré-filtra por mtime pra só abrir arquivos recentes e ainda
-// confere o timestamp de cada linha pra respeitar o limite da janela. Roda em
-// background (fora do MainActor) — o resultado é publicado pelo UsageModel.
-public enum SpendAggregator {
-  public static func report(projectsDirectory: URL, windowDays: Int, now: Date) -> SpendReport {
+// confere o timestamp de cada linha pra respeitar o limite da janela.
+//
+// Mantém um índice por arquivo (registros de uso + offset lido): os transcripts
+// só crescem por append, então um refresh lê apenas os bytes novos. Reescanear
+// tudo a cada vez custava ~40s de CPU e GBs de RAM com 30 dias de histórico.
+// Ser um actor também serializa os refreshes, evitando varreduras em paralelo.
+public actor SpendAggregator {
+  private let projectsDirectory: URL
+  private var indexByPath: [String: IndexedFile] = [:]
+
+  public init(projectsDirectory: URL) {
+    self.projectsDirectory = projectsDirectory
+  }
+
+  public func report(windowDays: Int, now: Date) -> SpendReport {
     let cutoff = now.addingTimeInterval(-Double(windowDays) * 86_400)
+    let recentFiles = updateIndex(modifiedAfter: cutoff)
+
     var byModel: [String: Accumulator] = [:]
     var byProject: [String: Accumulator] = [:]
-
-    for file in transcriptFiles(in: projectsDirectory)
-    where modificationDate(file) > cutoff {
-      accumulate(file: file, cutoff: cutoff, byModel: &byModel, byProject: &byProject)
+    for path in recentFiles {
+      for usage in indexByPath[path]?.usages ?? [] where usage.isInside(cutoff: cutoff) {
+        add(usage, to: &byModel[usage.model, default: Accumulator()])
+        add(usage, to: &byProject[usage.project, default: Accumulator()])
+      }
     }
 
     return SpendReport(
-      models: entries(from: byModel, name: ModelCatalog.displayName(forModel:)),
-      projects: entries(from: byProject, name: { $0 }),
+      models: Self.entries(from: byModel, name: ModelCatalog.displayName(forModel:)),
+      projects: Self.entries(from: byProject, name: { $0 }),
       windowDays: windowDays,
       generatedAt: now)
+  }
+
+  private struct IndexedFile {
+    var readOffset: UInt64 = 0
+    var usages: [BillableUsage] = []
   }
 
   private struct Accumulator {
@@ -31,29 +50,72 @@ public enum SpendAggregator {
     var cost = 0.0
   }
 
-  private static func accumulate(
-    file: URL, cutoff: Date, byModel: inout [String: Accumulator],
-    byProject: inout [String: Accumulator]
-  ) {
-    guard let data = FileManager.default.contents(atPath: file.path) else { return }
-    for line in data.split(separator: 0x0A, omittingEmptySubsequences: true) {
-      guard let usage = billableUsage(line: Data(line), cutoff: cutoff) else { continue }
-      add(usage, to: &byModel[usage.model, default: Accumulator()])
-      add(usage, to: &byProject[usage.project, default: Accumulator()])
-    }
-  }
-
   private struct BillableUsage {
     let model: String
     let project: String
+    let timestamp: Date?
     let inputTokens: Int
     let outputTokens: Int
     let cacheCreationTokens: Int
     let cacheReadTokens: Int
     let cost: Double
+
+    func isInside(cutoff: Date) -> Bool {
+      guard let timestamp else { return true }
+      return timestamp >= cutoff
+    }
   }
 
-  private static func billableUsage(line: Data, cutoff: Date) -> BillableUsage? {
+  private func updateIndex(modifiedAfter cutoff: Date) -> [String] {
+    let files = Self.transcriptFiles(in: projectsDirectory)
+    let existingPaths = Set(files.map(\.path))
+    indexByPath = indexByPath.filter { existingPaths.contains($0.key) }
+
+    let recentFiles = files.compactMap { file -> (path: String, size: UInt64)? in
+      let attributes = Self.attributes(file)
+      guard attributes.modificationDate > cutoff else { return nil }
+      return (file.path, attributes.size)
+    }
+    recentFiles.forEach { file in
+      withAutoreleasePool { indexNewBytes(path: file.path, size: file.size) }
+    }
+    return recentFiles.map(\.path)
+  }
+
+  private func indexNewBytes(path: String, size: UInt64) {
+    var indexed = indexByPath[path] ?? IndexedFile()
+    if size < indexed.readOffset { indexed = IndexedFile() }
+    guard size > indexed.readOffset,
+      let chunk = Self.completeLines(atPath: path, from: indexed.readOffset)
+    else { return }
+
+    JSONLineScanner.forEachLine(in: chunk, containing: Self.assistantMarker) { line in
+      guard let usage = Self.billableUsage(line: line) else { return }
+      indexed.usages.append(usage)
+    }
+    indexed.readOffset += UInt64(chunk.count)
+    indexByPath[path] = indexed
+  }
+
+  // Só consome até a última quebra de linha: a linha final pode estar sendo
+  // escrita pelo Claude Code e fica pro próximo refresh. Mapeia o arquivo em vez
+  // de ler: transcripts passam de 50MB, e um buffer desses por arquivo inflava o
+  // RSS (o malloc não devolve as páginas ao sistema).
+  private static func completeLines(atPath path: String, from offset: UInt64) -> Data? {
+    guard
+      let mapped = try? Data(contentsOf: URL(fileURLWithPath: path), options: .alwaysMapped),
+      offset < UInt64(mapped.count),
+      let lastNewline = mapped.lastIndex(of: 0x0A),
+      lastNewline >= Int(offset)
+    else { return nil }
+    return mapped[Int(offset)...lastNewline]
+  }
+
+  // Só linhas de resposta do assistente têm `usage`; checar os bytes antes evita
+  // parsear JSON de tool_results e prompts, que são a maior parte do arquivo.
+  private static let assistantMarker = Array(#""type":"assistant""#.utf8)
+
+  private static func billableUsage(line: Data) -> BillableUsage? {
     guard let row = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
       row["type"] as? String == "assistant",
       let message = row["message"] as? [String: Any],
@@ -61,7 +123,6 @@ public enum SpendAggregator {
       let usage = message["usage"] as? [String: Any],
       let pricing = ModelCatalog.pricing(forModel: model)
     else { return nil }
-    if let timestamp = timestamp(row), timestamp < cutoff { return nil }
 
     let input = usage["input_tokens"] as? Int ?? 0
     let output = usage["output_tokens"] as? Int ?? 0
@@ -71,6 +132,7 @@ public enum SpendAggregator {
     return BillableUsage(
       model: model,
       project: project(from: row),
+      timestamp: timestamp(row),
       inputTokens: input,
       outputTokens: output,
       cacheCreationTokens: cacheWrite.fiveMinute + cacheWrite.oneHour,
@@ -80,7 +142,7 @@ public enum SpendAggregator {
         cacheWrite1hTokens: cacheWrite.oneHour, cacheReadTokens: cacheRead))
   }
 
-  private static func add(_ usage: BillableUsage, to accumulator: inout Accumulator) {
+  private func add(_ usage: BillableUsage, to accumulator: inout Accumulator) {
     accumulator.inputTokens += usage.inputTokens
     accumulator.outputTokens += usage.outputTokens
     accumulator.cacheCreationTokens += usage.cacheCreationTokens
@@ -134,9 +196,12 @@ public enum SpendAggregator {
     return all.filter { $0.pathExtension == "jsonl" }
   }
 
-  private static func modificationDate(_ file: URL) -> Date {
+  private static func attributes(_ file: URL) -> (modificationDate: Date, size: UInt64) {
     let attributes = try? FileManager.default.attributesOfItem(atPath: file.path)
-    return (attributes?[.modificationDate] as? Date) ?? .distantPast
+    return (
+      (attributes?[.modificationDate] as? Date) ?? .distantPast,
+      (attributes?[.size] as? UInt64) ?? 0
+    )
   }
 
   private static let isoFractional: ISO8601DateFormatter = {

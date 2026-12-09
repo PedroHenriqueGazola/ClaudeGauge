@@ -22,6 +22,7 @@ final class TrayApp {
   private var spendModelItems: [UnsafeMutablePointer<GtkWidget>?] = []
   private var spendProjectItems: [UnsafeMutablePointer<GtkWidget>?] = []
   private var nextAllowedSpendRefresh: Date = .distantPast
+  private let spendAggregator = SpendAggregator(projectsDirectory: ClaudeConfig.projectsDirectory)
   private let spendWindowDays = 7
   private let spendSlotCount = 3
 
@@ -270,11 +271,9 @@ final class TrayApp {
     if !force && Date() < nextAllowedSpendRefresh { return }
     nextAllowedSpendRefresh = Date().addingTimeInterval(600)
     let windowDays = spendWindowDays
+    let spendAggregator = spendAggregator
     Task { [weak self] in
-      let report = await Task.detached(priority: .utility) {
-        SpendAggregator.report(
-          projectsDirectory: ClaudeConfig.projectsDirectory, windowDays: windowDays, now: Date())
-      }.value
+      let report = await spendAggregator.report(windowDays: windowDays, now: Date())
       guard let self else { return }
       runOnMainLoop { self.updateSpendMenu(report) }
     }

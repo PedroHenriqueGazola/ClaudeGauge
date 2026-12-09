@@ -25,6 +25,7 @@ final class UsageModel {
   private var timer: Timer?
   private var nextAllowedSpendRefresh: Date = .distantPast
   private var spendTask: Task<Void, Never>?
+  private let spendAggregator = SpendAggregator(projectsDirectory: ClaudeConfig.projectsDirectory)
 
   private var storedSpendPeriodDays: Int {
     let stored = UserDefaults.standard.integer(forKey: "spendPeriodDays")
@@ -123,9 +124,10 @@ final class UsageModel {
   }
 
   // Agrega os transcripts locais (custo/tokens por modelo e por projeto) na
-  // janela pedida. É caro (lê arquivos), então roda fora do MainActor e se
-  // auto-limita a cada 10min por período. Trocar o período (force) cancela o
-  // cálculo anterior — o skeleton aparece enquanto o novo não chega.
+  // janela pedida. A primeira passada é cara (lê arquivos), então roda fora do
+  // MainActor (no actor do aggregator) e se auto-limita a cada 10min por
+  // período. Trocar o período (force) descarta o resultado anterior — o
+  // skeleton aparece enquanto o novo não chega.
   func refreshSpend(periodDays: Int, force: Bool = false) {
     if !force && spendReport?.windowDays == periodDays && Date() < nextAllowedSpendRefresh {
       return
@@ -134,12 +136,9 @@ final class UsageModel {
     isComputingSpend = true
     nextAllowedSpendRefresh = Date().addingTimeInterval(600)
 
-    let projectsDirectory = ClaudeConfig.projectsDirectory
+    let spendAggregator = spendAggregator
     spendTask = Task { [weak self] in
-      let report = await Task.detached(priority: .utility) {
-        SpendAggregator.report(
-          projectsDirectory: projectsDirectory, windowDays: periodDays, now: Date())
-      }.value
+      let report = await spendAggregator.report(windowDays: periodDays, now: Date())
       guard let self, !Task.isCancelled else { return }
       self.spendReport = report
       self.isComputingSpend = false
