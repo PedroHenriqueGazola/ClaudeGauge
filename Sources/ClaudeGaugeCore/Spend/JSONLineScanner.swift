@@ -3,15 +3,28 @@ import Foundation
 // Varre um JSONL em bytes crus (memchr/memcmp) e só entrega as linhas que contêm
 // `marker`. `Data.split` itera byte a byte pelo Collection genérico e dominava o
 // custo em transcripts de dezenas de MB.
-enum JSONLineScanner {
-  static func forEachLine(in data: Data, containing marker: [UInt8], _ body: (Data) -> Void) {
+public enum JSONLineScanner {
+  public static func forEachLine(
+    in data: Data, containing marker: [UInt8], _ body: (Data) -> Void
+  ) {
+    forEachRawLine(in: data) { line in
+      if contains(line, marker) { body(Data(line)) }
+    }
+  }
+
+  public static func forEachLine(in data: Data, _ body: (Data) -> Void) {
+    forEachRawLine(in: data) { line in
+      if !line.isEmpty { body(Data(line)) }
+    }
+  }
+
+  private static func forEachRawLine(in data: Data, _ body: (UnsafeRawBufferPointer) -> Void) {
     data.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
       guard let base = buffer.baseAddress else { return }
       var lineStart = 0
       while lineStart < buffer.count {
         let lineEnd = endOfLine(base: base, from: lineStart, count: buffer.count)
-        let line = UnsafeRawBufferPointer(rebasing: buffer[lineStart..<lineEnd])
-        if contains(line, marker) { body(Data(line)) }
+        body(UnsafeRawBufferPointer(rebasing: buffer[lineStart..<lineEnd]))
         lineStart = lineEnd + 1
       }
     }

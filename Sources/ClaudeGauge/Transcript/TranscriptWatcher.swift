@@ -1,3 +1,4 @@
+import ClaudeGaugeCore
 import Foundation
 
 // O Claude Code grava cada sessão em ~/.claude/projects/<projeto>/<sessão>.jsonl,
@@ -16,6 +17,8 @@ final class TranscriptWatcher {
   private let queue = DispatchQueue(label: "com.pedrogazola.claudegauge.transcript")
 
   private let initialLookback: TimeInterval = 6 * 60 * 60
+  private static let initialTailBytes = 256 * 1024
+  private static let aiTitleMarker = Array(#""type":"ai-title""#.utf8)
 
   init(projectsDirectory: URL = TranscriptWatcher.defaultProjectsDirectory,
        onActivity: @escaping (SessionActivity) -> Void) {
@@ -53,16 +56,40 @@ final class TranscriptWatcher {
   private func loadInitialStates() {
     let cutoff = Date().addingTimeInterval(-initialLookback)
     for file in transcriptFiles() where modificationDate(file.path) > cutoff {
-      loadTail(file.path)
+      autoreleasepool { loadTail(file.path) }
     }
   }
 
   private func loadTail(_ path: String) {
-    guard let content = try? String(contentsOfFile: path, encoding: .utf8) else { return }
-    let rows = content.split(separator: "\n").compactMap { parseLine(Data($0.utf8)) }
+    let rows = tailRows(path) { rows in rows.contains(where: isRelevant) }
     rows.forEach(captureTitle)
     guard let last = rows.last(where: isRelevant) else { return }
     emitActivity(from: last, path: path, isLive: false)
+  }
+
+  // Lê só o fim do arquivo (transcripts passam de 50MB) e aumenta a janela até
+  // `isEnough` ficar satisfeito ou o arquivo acabar.
+  private func tailRows(_ path: String, until isEnough: ([[String: Any]]) -> Bool)
+    -> [[String: Any]]
+  {
+    guard let mapped = try? Data(contentsOf: URL(fileURLWithPath: path), options: .alwaysMapped)
+    else { return [] }
+    var window = Self.initialTailBytes
+    while true {
+      let rows = parseRows(lastBytes: window, of: mapped)
+      if window >= mapped.count || isEnough(rows) { return rows }
+      window *= 4
+    }
+  }
+
+  private func parseRows(lastBytes count: Int, of data: Data) -> [[String: Any]] {
+    let tail = data.suffix(count)
+    let firstCompleteLine = count < data.count ? tail.firstIndex(of: 0x0A).map { $0 + 1 } : nil
+    var rows: [[String: Any]] = []
+    JSONLineScanner.forEachLine(in: tail[(firstCompleteLine ?? tail.startIndex)...]) { line in
+      if let row = parseLine(line) { rows.append(row) }
+    }
+    return rows
   }
 
   private func seekToEndOfExistingFiles() {
@@ -175,16 +202,18 @@ final class TranscriptWatcher {
   }
 
   private func readTitleFromFile(_ path: String) -> String? {
-    guard let content = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
-    for line in content.split(separator: "\n").reversed() {
-      guard let row = parseLine(Data(line.utf8)),
+    guard let mapped = try? Data(contentsOf: URL(fileURLWithPath: path), options: .alwaysMapped)
+    else { return nil }
+    var latestTitle: String?
+    JSONLineScanner.forEachLine(in: mapped, containing: Self.aiTitleMarker) { line in
+      guard let row = parseLine(line),
         row["type"] as? String == "ai-title",
         let title = (row["aiTitle"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
         !title.isEmpty
-      else { continue }
-      return title
+      else { return }
+      latestTitle = title
     }
-    return nil
+    return latestTitle
   }
 
   private func timestamp(_ row: [String: Any]) -> Date? {
