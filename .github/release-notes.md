@@ -1,8 +1,11 @@
 ## Novidades
 
-- 🛠️ **Correção:** a notificação "precisa de você" não rouba mais o foco da janela em que você está — o ClaudeGauge recebe o aviso em segundo plano.
+- ⚡ **Bem mais leve:** a aba **Gastos** não relê mais todo o histórico de transcripts a cada atualização. Ela mantém um índice incremental (salvo em cache) e lê só o que mudou. Com 30 dias de histórico, o app caía de ~40s de CPU a cada 10 min e ~560 MB de memória para ~2s na abertura e ~120 MB.
+- 🚀 **Abertura mais rápida:** a reconstrução das sessões abertas lê só o fim de cada transcript.
+- 👥 **Correção:** dá pra conectar duas contas da **mesma organização**; adicionar a segunda não substitui mais a primeira. O email aparece sob o nome da org.
+- 🛠️ **Correção:** a janela "Claude Gauge Settings" não abre mais em branco.
 
-Quem usa o aviso "precisa de você" só precisa trocar o app; o hook se ajusta sozinho ao abrir.
+A primeira abertura depois de atualizar monta o índice de gastos (alguns segundos de CPU); as seguintes já usam o cache.
 
 ## Instalar (macOS)
 
