@@ -8,25 +8,42 @@ import Foundation
 // Mantém um índice por arquivo (registros de uso + offset lido): os transcripts
 // só crescem por append, então um refresh lê apenas os bytes novos. Reescanear
 // tudo a cada vez custava ~40s de CPU e GBs de RAM com 30 dias de histórico.
-// Ser um actor também serializa os refreshes, evitando varreduras em paralelo.
+// O índice é salvo em disco (SpendIndexStore) pra que o boot também não
+// reescaneie. Ser um actor serializa os refreshes, evitando varreduras em
+// paralelo.
 public actor SpendAggregator {
   private let projectsDirectory: URL
+  private let indexFile: URL?
+  private let retentionDays: Int
   private var indexByPath: [String: IndexedFile] = [:]
+  private var hasLoadedIndex = false
 
-  public init(projectsDirectory: URL) {
+  public init(
+    projectsDirectory: URL, indexFile: URL? = SpendIndexStore.defaultFile, retentionDays: Int = 31
+  ) {
     self.projectsDirectory = projectsDirectory
+    self.indexFile = indexFile
+    self.retentionDays = retentionDays
   }
 
   public func report(windowDays: Int, now: Date) -> SpendReport {
+    loadIndexIfNeeded()
     let cutoff = now.addingTimeInterval(-Double(windowDays) * 86_400)
-    let recentFiles = updateIndex(modifiedAfter: cutoff)
+    let update = updateIndex(modifiedAfter: cutoff, now: now, windowDays: windowDays)
+    if update.hasChanges, let indexFile { SpendIndexStore.save(indexByPath, to: indexFile) }
 
     var byModel: [String: Accumulator] = [:]
     var byProject: [String: Accumulator] = [:]
-    for path in recentFiles {
+    var pricingByModel: [String: ModelPricing?] = [:]
+    for path in update.recentPaths {
       for usage in indexByPath[path]?.usages ?? [] where usage.isInside(cutoff: cutoff) {
-        add(usage, to: &byModel[usage.model, default: Accumulator()])
-        add(usage, to: &byProject[usage.project, default: Accumulator()])
+        let pricing = pricingByModel[usage.model]
+          ?? ModelCatalog.pricing(forModel: usage.model)
+        pricingByModel[usage.model] = pricing
+        guard let pricing else { continue }
+        let cost = Self.cost(of: usage, pricing: pricing)
+        add(usage, cost: cost, to: &byModel[usage.model, default: Accumulator()])
+        add(usage, cost: cost, to: &byProject[usage.project, default: Accumulator()])
       }
     }
 
@@ -37,11 +54,6 @@ public actor SpendAggregator {
       generatedAt: now)
   }
 
-  private struct IndexedFile {
-    var readOffset: UInt64 = 0
-    var usages: [BillableUsage] = []
-  }
-
   private struct Accumulator {
     var inputTokens = 0
     var outputTokens = 0
@@ -50,51 +62,59 @@ public actor SpendAggregator {
     var cost = 0.0
   }
 
-  private struct BillableUsage {
-    let model: String
-    let project: String
-    let timestamp: Date?
-    let inputTokens: Int
-    let outputTokens: Int
-    let cacheCreationTokens: Int
-    let cacheReadTokens: Int
-    let cost: Double
-
-    func isInside(cutoff: Date) -> Bool {
-      guard let timestamp else { return true }
-      return timestamp >= cutoff
-    }
+  private func loadIndexIfNeeded() {
+    guard !hasLoadedIndex else { return }
+    hasLoadedIndex = true
+    guard let indexFile else { return }
+    indexByPath = SpendIndexStore.load(from: indexFile)
   }
 
-  private func updateIndex(modifiedAfter cutoff: Date) -> [String] {
+  private func updateIndex(modifiedAfter cutoff: Date, now: Date, windowDays: Int)
+    -> (recentPaths: [String], hasChanges: Bool)
+  {
     let files = Self.transcriptFiles(in: projectsDirectory)
-    let existingPaths = Set(files.map(\.path))
-    indexByPath = indexByPath.filter { existingPaths.contains($0.key) }
+    let didPrune = pruneIndex(keeping: Set(files.map(\.path)), now: now, windowDays: windowDays)
 
-    let recentFiles = files.compactMap { file -> (path: String, size: UInt64)? in
+    let recentFiles = files.compactMap { file -> (path: String, size: UInt64, modified: Date)? in
       let attributes = Self.attributes(file)
       guard attributes.modificationDate > cutoff else { return nil }
-      return (file.path, attributes.size)
+      return (file.path, attributes.size, attributes.modificationDate)
     }
-    recentFiles.forEach { file in
-      withAutoreleasePool { indexNewBytes(path: file.path, size: file.size) }
+    let indexedPaths = recentFiles.filter { file in
+      withAutoreleasePool {
+        indexNewBytes(path: file.path, size: file.size, modified: file.modified)
+      }
     }
-    return recentFiles.map(\.path)
+    return (recentFiles.map(\.path), didPrune || !indexedPaths.isEmpty)
   }
 
-  private func indexNewBytes(path: String, size: UInt64) {
+  private func pruneIndex(keeping existingPaths: Set<String>, now: Date, windowDays: Int) -> Bool {
+    let keptDays = max(retentionDays, windowDays)
+    let oldest = now.addingTimeInterval(-Double(keptDays) * 86_400)
+    let kept = indexByPath.filter { path, indexed in
+      existingPaths.contains(path) && indexed.lastModified > oldest
+    }
+    defer { indexByPath = kept }
+    return kept.count != indexByPath.count
+  }
+
+  // Retorna se o índice do arquivo mudou (bytes novos lidos ou arquivo reescrito).
+  private func indexNewBytes(path: String, size: UInt64, modified: Date) -> Bool {
     var indexed = indexByPath[path] ?? IndexedFile()
-    if size < indexed.readOffset { indexed = IndexedFile() }
+    let wasRewritten = size < indexed.readOffset
+    if wasRewritten { indexed = IndexedFile() }
+    indexed.lastModified = modified
+    defer { indexByPath[path] = indexed }
     guard size > indexed.readOffset,
       let chunk = Self.completeLines(atPath: path, from: indexed.readOffset)
-    else { return }
+    else { return wasRewritten }
 
     JSONLineScanner.forEachLine(in: chunk, containing: Self.assistantMarker) { line in
-      guard let usage = Self.billableUsage(line: line) else { return }
+      guard let usage = Self.usageRecord(line: line) else { return }
       indexed.usages.append(usage)
     }
     indexed.readOffset += UInt64(chunk.count)
-    indexByPath[path] = indexed
+    return true
   }
 
   // Só consome até a última quebra de linha: a linha final pode estar sendo
@@ -115,39 +135,39 @@ public actor SpendAggregator {
   // parsear JSON de tool_results e prompts, que são a maior parte do arquivo.
   private static let assistantMarker = Array(#""type":"assistant""#.utf8)
 
-  private static func billableUsage(line: Data) -> BillableUsage? {
+  private static func usageRecord(line: Data) -> UsageRecord? {
     guard let row = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
       row["type"] as? String == "assistant",
       let message = row["message"] as? [String: Any],
       let model = message["model"] as? String,
-      let usage = message["usage"] as? [String: Any],
-      let pricing = ModelCatalog.pricing(forModel: model)
+      let usage = message["usage"] as? [String: Any]
     else { return nil }
 
-    let input = usage["input_tokens"] as? Int ?? 0
-    let output = usage["output_tokens"] as? Int ?? 0
     let cacheWrite = cacheWriteTokens(usage)
-    let cacheRead = usage["cache_read_input_tokens"] as? Int ?? 0
-
-    return BillableUsage(
+    return UsageRecord(
       model: model,
       project: project(from: row),
       timestamp: timestamp(row),
-      inputTokens: input,
-      outputTokens: output,
-      cacheCreationTokens: cacheWrite.fiveMinute + cacheWrite.oneHour,
-      cacheReadTokens: cacheRead,
-      cost: pricing.cost(
-        inputTokens: input, outputTokens: output, cacheWrite5mTokens: cacheWrite.fiveMinute,
-        cacheWrite1hTokens: cacheWrite.oneHour, cacheReadTokens: cacheRead))
+      inputTokens: usage["input_tokens"] as? Int ?? 0,
+      outputTokens: usage["output_tokens"] as? Int ?? 0,
+      cacheWrite5mTokens: cacheWrite.fiveMinute,
+      cacheWrite1hTokens: cacheWrite.oneHour,
+      cacheReadTokens: usage["cache_read_input_tokens"] as? Int ?? 0)
   }
 
-  private func add(_ usage: BillableUsage, to accumulator: inout Accumulator) {
+  private static func cost(of usage: UsageRecord, pricing: ModelPricing) -> Double {
+    pricing.cost(
+      inputTokens: usage.inputTokens, outputTokens: usage.outputTokens,
+      cacheWrite5mTokens: usage.cacheWrite5mTokens, cacheWrite1hTokens: usage.cacheWrite1hTokens,
+      cacheReadTokens: usage.cacheReadTokens)
+  }
+
+  private func add(_ usage: UsageRecord, cost: Double, to accumulator: inout Accumulator) {
     accumulator.inputTokens += usage.inputTokens
     accumulator.outputTokens += usage.outputTokens
-    accumulator.cacheCreationTokens += usage.cacheCreationTokens
+    accumulator.cacheCreationTokens += usage.cacheWrite5mTokens + usage.cacheWrite1hTokens
     accumulator.cacheReadTokens += usage.cacheReadTokens
-    accumulator.cost += usage.cost
+    accumulator.cost += cost
   }
 
   private static func entries(from accumulators: [String: Accumulator], name: (String) -> String)
