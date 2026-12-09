@@ -8,8 +8,10 @@ struct ClaudeGaugeApp: App {
   @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
   var body: some Scene {
+    // O AppDelegate abre as configurações numa NSWindow própria, mas o SwiftUI
+    // ainda abre esta cena por ⌘, / "Ajustes…" — vazia, ela aparecia em branco.
     Settings {
-      EmptyView()
+      SettingsView(model: UsageModel.shared)
     }
   }
 }
